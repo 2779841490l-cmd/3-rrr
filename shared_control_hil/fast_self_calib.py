@@ -86,6 +86,7 @@ class FastSelfCalibrator:
         self._play_half_w = np.array([8.5, 4.9], dtype=float)
         self._play_off = np.zeros(2, dtype=float)
         self._last_u_lin = self.u0_neutral.copy()
+        self.pulse_bounds: Tuple[float, float, float, float] = (1150.0, 1850.0, 1150.0, 1850.0)
 
     def _load_config(self) -> Dict:
         with open(self.config_path, "r", encoding="utf-8") as f:
@@ -214,15 +215,38 @@ class FastSelfCalibrator:
         """
         return self.J_screen_to_stage @ np.array([float(cx_off_px), float(cy_off_px)], dtype=float)
 
+    def set_pulse_bounds(
+        self, s1_lo: float, s1_hi: float, s2_lo: float, s2_hi: float
+    ) -> None:
+        """Configure active per-axis servo pulse bounds (s1_lo, s1_hi, s2_lo, s2_hi) in us."""
+        self.pulse_bounds = (float(s1_lo), float(s1_hi), float(s2_lo), float(s2_hi))
+
+    def clamp_pair(self, s1: float, s2: float) -> Tuple[float, float]:
+        """Clamp (s1, s2) using this calibrator's active pulse_bounds."""
+        lo1, hi1, lo2, hi2 = self.pulse_bounds
+        return self.clamp_servo_pair(s1, s2, lo=lo1, hi=hi1, s2_lo=lo2, s2_hi=hi2)
+
     @staticmethod
-    def clamp_servo_pair(s1: float, s2: float, lo: float = 1150.0, hi: float = 1850.0) -> Tuple[float, float]:
-        """Clamp servo pulses within [1150, 1850] us while preserving Dual-Y (s3 = 3000 - s2)."""
-        u1 = float(np.clip(float(s1), lo, hi))
-        u2 = float(np.clip(float(s2), lo, hi))
-        if 3000.0 - u2 < lo:
-            u2 = 3000.0 - lo
-        elif 3000.0 - u2 > hi:
-            u2 = 3000.0 - hi
+    def clamp_servo_pair(
+        s1: float,
+        s2: float,
+        lo: float = 1150.0,
+        hi: float = 1850.0,
+        s2_lo: Optional[float] = None,
+        s2_hi: Optional[float] = None,
+    ) -> Tuple[float, float]:
+        """Clamp servo pulses within active per-axis bounds while preserving Dual-Y (s3 = 3000 - s2)."""
+        y_lo = float(lo if s2_lo is None else s2_lo)
+        y_hi = float(hi if s2_hi is None else s2_hi)
+        s3_lo = 3000.0 - y_hi
+        s3_hi = 3000.0 - y_lo
+        u1 = float(np.clip(float(s1), float(lo), float(hi)))
+        u2 = float(np.clip(float(s2), y_lo, y_hi))
+        u3 = 3000.0 - u2
+        if u3 < s3_lo:
+            u2 = 3000.0 - s3_lo
+        elif u3 > s3_hi:
+            u2 = 3000.0 - s3_hi
         return u1, u2
 
     def stage_pos_to_pulses(
@@ -276,7 +300,7 @@ class FastSelfCalibrator:
 
         if manifold is not None and hasattr(manifold, "cur_rect_pos"):
             manifold.cur_rect_pos = np.array([float(x_cmd), float(y_cmd)], dtype=float)
-        e1, e2 = self.clamp_servo_pair(float(u_cmd[0]), float(u_cmd[1]))
+        e1, e2 = self.clamp_pair(float(u_cmd[0]), float(u_cmd[1]))
         return e1, e2, u_lin, play_g
 
     @classmethod
@@ -288,6 +312,7 @@ class FastSelfCalibrator:
         boost_scale: float = 1.25,
         min_kick_us: float = 5.5,
         max_kick_us: float = 22.0,
+        pulse_bounds: Optional[Tuple[float, float, float, float]] = None,
     ) -> Optional[Tuple[float, float]]:
         """
         Compute WS63 B_CMD transient stiction-breaker pulse pair (b1, b2) around (e1, e2).
@@ -302,6 +327,11 @@ class FastSelfCalibrator:
                 du_b[ax] = float(np.clip(math.copysign(mag, d_ax), -float(max_kick_us), float(max_kick_us)))
         if abs(du_b[0]) <= 0.0 and abs(du_b[1]) <= 0.0:
             return None
+        if pulse_bounds is not None:
+            lo1, hi1, lo2, hi2 = pulse_bounds
+            return cls.clamp_servo_pair(
+                float(e1 + du_b[0]), float(e2 + du_b[1]), lo=lo1, hi=hi1, s2_lo=lo2, s2_hi=hi2
+            )
         return cls.clamp_servo_pair(float(e1 + du_b[0]), float(e2 + du_b[1]))
 
     @classmethod
@@ -313,6 +343,7 @@ class FastSelfCalibrator:
         e2: float,
         boost_scale: float = 1.55,
         boost_dur_ms: float = 32.0,
+        pulse_bounds: Optional[Tuple[float, float, float, float]] = None,
     ) -> Optional[Tuple[float, float, int]]:
         """
         Compute X/Y-asymmetric WS63 B_CMD transient overdrive (b1, b2, dur_us) matched to
@@ -353,7 +384,13 @@ class FastSelfCalibrator:
         dur_base = 24.0 + 0.45 * min(dp_n, 45.0)
         dur_scaled = dur_base * (float(boost_dur_ms) / 32.0 if float(boost_dur_ms) > 0.0 else 1.0)
         bst_ms = float(np.clip(dur_scaled, 24.0, 40.0))
-        b1, b2 = cls.clamp_servo_pair(float(e1 + du_b[0]), float(e2 + du_b[1]))
+        if pulse_bounds is not None:
+            lo1, hi1, lo2, hi2 = pulse_bounds
+            b1, b2 = cls.clamp_servo_pair(
+                float(e1 + du_b[0]), float(e2 + du_b[1]), lo=lo1, hi=hi1, s2_lo=lo2, s2_hi=hi2
+            )
+        else:
+            b1, b2 = cls.clamp_servo_pair(float(e1 + du_b[0]), float(e2 + du_b[1]))
         return b1, b2, int(round(bst_ms * 1000.0))
 
     @staticmethod

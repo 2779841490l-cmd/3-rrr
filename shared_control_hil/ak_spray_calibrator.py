@@ -114,20 +114,29 @@ def _clamp_servo_pair(
     prev_u1: Optional[float] = None,
     prev_u2: Optional[float] = None,
     max_step_us: float = 55.0,
+    bounds: Optional[Tuple[float, float, float, float]] = None,
 ) -> Tuple[float, float]:
-    """Enforce [1150, 1850] us hard limits, slew cap, and Dual-Y safety sum u_y1+u_y2=3000."""
+    """Enforce active pulse bounds (default [1150, 1850] us), slew cap, and Dual-Y u_y1+u_y2=3000."""
     if prev_u1 is not None and prev_u2 is not None and max_step_us > 0.0:
         u1 = float(np.clip(u1, prev_u1 - max_step_us, prev_u1 + max_step_us))
         u2 = float(np.clip(u2, prev_u2 - max_step_us, prev_u2 + max_step_us))
 
-    u1 = float(np.clip(u1, WS63ServoDriver.SAFE_MIN_US, WS63ServoDriver.SAFE_MAX_US))
-    u2 = float(np.clip(u2, WS63ServoDriver.SAFE_MIN_US, WS63ServoDriver.SAFE_MAX_US))
-    # Dual-Y mirror invariant u_s3 = 3000 - u2 must also stay within [1150, 1850]
+    if bounds is not None:
+        s1_lo, s1_hi, s2_lo, s2_hi = (float(bounds[0]), float(bounds[1]), float(bounds[2]), float(bounds[3]))
+    else:
+        s1_lo = s2_lo = float(WS63ServoDriver.SAFE_MIN_US)
+        s1_hi = s2_hi = float(WS63ServoDriver.SAFE_MAX_US)
+    s3_lo = 3000.0 - s2_hi
+    s3_hi = 3000.0 - s2_lo
+
+    u1 = float(np.clip(u1, s1_lo, s1_hi))
+    u2 = float(np.clip(u2, s2_lo, s2_hi))
+    # Dual-Y mirror invariant u_s3 = 3000 - u2 must stay within [s3_lo, s3_hi]
     u3 = 3000.0 - u2
-    if u3 < WS63ServoDriver.SAFE_MIN_US:
-        u2 = 3000.0 - WS63ServoDriver.SAFE_MIN_US
-    elif u3 > WS63ServoDriver.SAFE_MAX_US:
-        u2 = 3000.0 - WS63ServoDriver.SAFE_MAX_US
+    if u3 < s3_lo:
+        u2 = 3000.0 - s3_lo
+    elif u3 > s3_hi:
+        u2 = 3000.0 - s3_hi
     return u1, u2
 
 
@@ -715,8 +724,9 @@ class AK47SprayCalibrator:
                     if use_b_cmd and getattr(trainer.driver, "b_cmd_supported", False) and (abs(du_boost[0]) > 2.0 or abs(du_boost[1]) > 2.0):
                         u_eq_b = u_eq_table[b_target]
                         u_bst_b = u_eq_b + du_boost
-                        b1, b2 = _clamp_servo_pair(float(u_bst_b[0]), float(u_bst_b[1]), prev_u1=prev_u1, prev_u2=prev_u2, max_step_us=90.0)
-                        e1, e2 = _clamp_servo_pair(float(u_eq_b[0]), float(u_eq_b[1]), prev_u1=prev_u1, prev_u2=prev_u2, max_step_us=75.0)
+                        bounds_ak = getattr(self.calibrator, "pulse_bounds", None)
+                        b1, b2 = _clamp_servo_pair(float(u_bst_b[0]), float(u_bst_b[1]), prev_u1=prev_u1, prev_u2=prev_u2, max_step_us=90.0, bounds=bounds_ak)
+                        e1, e2 = _clamp_servo_pair(float(u_eq_b[0]), float(u_eq_b[1]), prev_u1=prev_u1, prev_u2=prev_u2, max_step_us=75.0, bounds=bounds_ak)
                         trainer.driver.send_ballistic_pulse(b1, b2, e1, e2, bst_us=20000)
                         prev_u1, prev_u2 = e1, e2
                         first_write = False
@@ -761,6 +771,7 @@ class AK47SprayCalibrator:
                 prev_u1=prev_u1,
                 prev_u2=prev_u2,
                 max_step_us=75.0,
+                bounds=getattr(self.calibrator, "pulse_bounds", None),
             )
             if first_write or abs(u1 - prev_u1) >= 0.05 or abs(u2 - prev_u2) >= 0.05:
                 trainer.driver.send_raw_pulses(u1, u2)

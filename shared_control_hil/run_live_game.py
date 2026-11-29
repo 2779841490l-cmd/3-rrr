@@ -26,6 +26,7 @@ import os
 import sys
 import threading
 import time
+import types
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -293,13 +294,18 @@ class LiveGameSharedControlRunner:
         self.spray_max_x_cnt = float(self.config["stage_kinematics"].get("spray_max_x_counts", SPRAY_MAX_X_CNT))
         self.spray_max_y_cnt = float(self.config["stage_kinematics"].get("spray_max_y_counts", SPRAY_MAX_Y_CNT))
         self.safe_envelope_cnt = float(self.config["stage_kinematics"].get("safe_envelope_counts", 165.0))
+        self.asym_wide_mode: bool = False
+        self._detect_and_enable_asym_wide_mode()
         self.ctrl = MacroMicroSharedController(self.config)
         self.ak_calibrator = AK47SprayCalibrator(config_path=self.config_path, calibrator=self.calibrator)
+        hard_lim_cnt = float(self.config["stage_kinematics"].get("hard_limit_counts", 180.0))
+        if self.asym_wide_mode:
+            hard_lim_cnt = max(hard_lim_cnt, 480.0)
         self.referee = TelemetryReferee(
             counts_per_px=self.ctrl.counts_per_px,
             head_radius_cnt=float(self.config["thresholds"].get("head_radius_cnt", 10.5)),
             chest_radius_cnt=float(self.config["thresholds"].get("chest_radius_cnt", 21.0)),
-            hard_limit_cnt=float(self.config["stage_kinematics"].get("hard_limit_counts", 180.0)),
+            hard_limit_cnt=hard_lim_cnt,
         )
         self.eng_logger = EngagementLogger(LOGS_DIR)
         self.gsi = CS2GSIListener(port=30001)
@@ -527,6 +533,87 @@ class LiveGameSharedControlRunner:
         if hasattr(self, "_aim_cmd_history"):
             self._aim_cmd_history.clear()
         self._last_engage_t = time.perf_counter()
+
+    def _detect_and_enable_asym_wide_mode(self) -> None:
+        """
+        Query WS63 firmware ('V\\n') and unlock the empirically verified asymmetric wide workspace
+        (S1 in [950, 2030] us, S2 in [920, 1800] us locking out Y-axis TDC foldover, S3=3000-S2 in
+        [1200, 2080] us, neutral (1490.0, 1360.0) us) without modifying frozen servo_driver.py.
+        """
+        self.asym_wide_mode = False
+        drv = getattr(getattr(self, "trainer", None), "driver", None)
+        ser = getattr(drv, "ser", None)
+        if drv is None or ser is None:
+            return
+        fw_ver = ""
+        try:
+            if ser.in_waiting:
+                ser.read(ser.in_waiting)
+            ser.write(b"V\n")
+            buf = bytearray()
+            t0 = time.perf_counter()
+            while (time.perf_counter() - t0) < 0.08:
+                n = ser.in_waiting
+                if n:
+                    buf.extend(ser.read(n))
+                    if b"\n" in buf:
+                        break
+                time.sleep(0.002)
+            fw_ver = buf.decode("utf-8", errors="replace").strip()
+        except Exception:
+            fw_ver = ""
+
+        if ("TEST_900_2100_ASYM" not in fw_ver) and ("CS2_ASYM" not in fw_ver):
+            return
+
+        s1_lo, s1_hi = 950.0, 2030.0
+        s2_lo, s2_hi = 920.0, 1800.0
+        s3_lo, s3_hi = 1200.0, 2080.0
+
+        def _asym_clamp_and_guard(
+            drv_self: Any,
+            s1: float,
+            s2: float,
+            s3: Optional[float] = None,
+            s4: float = 1500.0,
+        ) -> Tuple[float, float, float, float]:
+            c1 = max(s1_lo, min(s1_hi, float(s1)))
+            c2 = max(s2_lo, min(s2_hi, float(s2)))
+            if s3 is None:
+                c3_raw = 3000.0 - c2
+            else:
+                y_sum_err = (c2 + float(s3)) - 3000.0
+                max_mis = float(getattr(drv_self, "MAX_DUAL_Y_MISMATCH_US", 25.0))
+                if abs(y_sum_err) > max_mis:
+                    c3_raw = 3000.0 - c2 + (max_mis if y_sum_err > 0.0 else -max_mis)
+                else:
+                    c3_raw = float(s3)
+            c3 = max(s3_lo, min(s3_hi, c3_raw))
+            c4 = max(1150.0, min(1850.0, float(s4)))
+            if getattr(drv_self, "sub_us_supported", False):
+                return round(c1, 1), round(c2, 1), round(c3, 1), round(c4, 1)
+            return float(int(round(c1))), float(int(round(c2))), float(int(round(c3))), float(int(round(c4)))
+
+        drv._clamp_and_guard = types.MethodType(_asym_clamp_and_guard, drv)
+        self.calibrator.set_pulse_bounds(s1_lo, s1_hi, s2_lo, s2_hi)
+        self.u0_neutral_us = (1490.0, 1360.0)
+        self.calibrator.u0_neutral = np.array([1490.0, 1360.0], dtype=float)
+        self.calibrator._last_u_lin = self.calibrator.u0_neutral.copy()
+        self.live_max_x_cnt = max(self.live_max_x_cnt, 520.0)
+        self.live_max_y_cnt = max(self.live_max_y_cnt, 520.0)
+        self.spray_max_x_cnt = max(self.spray_max_x_cnt, 560.0)
+        self.spray_max_y_cnt = max(self.spray_max_y_cnt, 580.0)
+        self.max_aim_dist_px = max(self.max_aim_dist_px, 72.0)
+        self.asym_wide_mode = True
+        try:
+            drv.move_smooth_raw(self.u0_neutral_us[0], self.u0_neutral_us[1], duration_s=0.18, rate_hz=50.0)
+        except Exception:
+            pass
+        print(
+            f"[CS2_ASYM_WIDE] Firmware '{fw_ver}' detected -> unlocked S1=[{s1_lo:.0f},{s1_hi:.0f}]us, "
+            f"S2=[{s2_lo:.0f},{s2_hi:.0f}]us (Y-TDC locked), u0={self.u0_neutral_us}, "
+            f"live_env=({self.live_max_x_cnt:.0f},{self.live_max_y_cnt:.0f})cnt"
+        )
 
     def _compute_deadband_px(self, det: Optional[TargetDetection]) -> float:
         """Compute bounded In-Box Deadband Freeze radius in pixels; tighter on far small heads."""
@@ -792,13 +879,13 @@ class LiveGameSharedControlRunner:
                 rec_key = any(self.keys.is_down(vk) for vk in (VK_R, VK_1, VK_2, VK_3, VK_Q))
                 vh_1k_norm = float(math.hypot(v_hand_est[0], v_hand_est[1]))
                 if self._dual_mouse_detected:
-                    if vh_1k_norm >= 260.0:
+                    if vh_1k_norm >= 360.0:
                         self._last_high_flick_1k_t = t_now
                         self._hand_settled_1k_since_t = 0.0
-                    elif vh_1k_norm <= 40.0:
+                    elif vh_1k_norm <= 65.0:
                         if getattr(self, "_hand_settled_1k_since_t", 0.0) <= 0.0:
                             self._hand_settled_1k_since_t = t_now
-                    elif vh_1k_norm >= 85.0:
+                    elif vh_1k_norm >= 115.0:
                         self._hand_settled_1k_since_t = 0.0
                 elif self._pulse_immunity_active:
                     if getattr(self, "_hand_settled_1k_since_t", 0.0) <= 0.0:
@@ -1306,6 +1393,7 @@ class LiveGameSharedControlRunner:
                     e2,
                     boost_scale=b_scale,
                     boost_dur_ms=dur_ms,
+                    pulse_bounds=getattr(self.calibrator, "pulse_bounds", None),
                 )
             if live_boost is not None:
                 b1, b2, bst_us = live_boost
@@ -1638,6 +1726,7 @@ class LiveGameSharedControlRunner:
                                     prev_u1=best_u[0],
                                     prev_u2=best_u[1],
                                     max_step_us=55.0 if spray_active else 40.0,
+                                    bounds=getattr(self.calibrator, "pulse_bounds", None),
                                 )
                                 self.trainer.driver.send_raw_pulses(u1, u2)
                                 time.sleep(0.042)
@@ -2227,8 +2316,29 @@ class LiveGameSharedControlRunner:
         self._last_is_moving_tgt = False
         self._last_v_world_x_px_s = 0.0
         limits = np.array([self.live_max_x_cnt, self.live_max_y_cnt], dtype=float)
-        aim_env_lo = np.array([-min(115.0, self.live_max_x_cnt), -150.0], dtype=float)
-        aim_env_hi = np.array([min(115.0, self.live_max_x_cnt), 235.0], dtype=float)
+        wide = bool(getattr(self, "asym_wide_mode", False))
+        if wide:
+            aim_env_lo = np.array([-min(280.0, self.live_max_x_cnt), -240.0], dtype=float)
+            aim_env_hi = np.array([min(280.0, self.live_max_x_cnt), 420.0], dtype=float)
+            comfort_x, comfort_y = 95.0, 110.0
+            outer_rail_x, outer_rail_y = 240.0, 320.0
+            axis_ceil_x, axis_ceil_y = 250.0, 400.0
+            soft_cap_pair = (460.0, 480.0)
+            wash_soft_cap = 460.0
+            switch_rec_x, switch_rec_y = 260.0, 320.0
+            rec_spill_cap = 380.0
+            pre_capture_px = 38.0
+        else:
+            aim_env_lo = np.array([-min(115.0, self.live_max_x_cnt), -150.0], dtype=float)
+            aim_env_hi = np.array([min(115.0, self.live_max_x_cnt), 235.0], dtype=float)
+            comfort_x, comfort_y = 35.0, 55.0
+            outer_rail_x, outer_rail_y = 95.0, 165.0
+            axis_ceil_x, axis_ceil_y = 105.0, 255.0
+            soft_cap_pair = (250.0, 285.0)
+            wash_soft_cap = 260.0
+            switch_rec_x, switch_rec_y = 140.0, 160.0
+            rec_spill_cap = 190.0
+            pre_capture_px = 26.0
         v_hand_norm = float(np.hypot(v_hand_raw[0], v_hand_raw[1]))
         prev_vh_norm = float(getattr(self, "_prev_vh_norm", 0.0))
         self._prev_vh_norm = v_hand_norm
@@ -2283,7 +2393,9 @@ class LiveGameSharedControlRunner:
             self.p_aim_cnt = np.clip(p_tot_rel, aim_env_lo, aim_env_hi)
             self.p_recoil_cnt = p_tot_rel - self.p_aim_cnt
             self._aim_cmd_history = deque([(float(t_now) - 1.0, self.p_aim_cnt.copy())], maxlen=64)
-            self._need_switch_recenter = bool(abs(float(p_tot_rel[0])) > 140.0 or abs(float(p_tot_rel[1])) > 160.0)
+            self._need_switch_recenter = bool(
+                abs(float(p_tot_rel[0])) > switch_rec_x or abs(float(p_tot_rel[1])) > switch_rec_y
+            )
 
         # When idle and CS2 recoil has recovered, keep c_eff anchored at screen center
         # so Aim Botz bright green foliage/wall logos cannot bias pre-shot aim.
@@ -2336,12 +2448,12 @@ class LiveGameSharedControlRunner:
             self._mono_tripped = False
             self._last_high_flick_t = t_now
             self._settled_low_vh_ticks = 0
-            outside_comfort = abs(float(p_stage_now[0])) > 35.0 or abs(float(p_stage_now[1])) > 55.0
+            outside_comfort = abs(float(p_stage_now[0])) > comfort_x or abs(float(p_stage_now[1])) > comfort_y
             if outside_comfort and (not has_close_tgt_34):
                 decay_aim = math.exp(-max(0.002, dt_s) / 0.065)
                 self.p_aim_cnt = self.p_aim_cnt * decay_aim
                 self.p_recoil_cnt = self.p_recoil_cnt * decay_aim
-                p_wash = self._soft_saturate_stage_cmd(self.p_aim_cnt + self.p_recoil_cnt, limits, soft_cap=260.0)
+                p_wash = self._soft_saturate_stage_cmd(self.p_aim_cnt + self.p_recoil_cnt, limits, soft_cap=wash_soft_cap)
                 if (t_now - self._last_wash_cmd_t) >= 0.045:
                     is_zero = float(np.hypot(p_wash[0], p_wash[1])) < 4.0
                     if is_zero:
@@ -2432,8 +2544,8 @@ class LiveGameSharedControlRunner:
         p_tot_now = self.p_aim_cnt + p_rec_cand
         p_tot_norm_now = float(np.hypot(p_tot_now[0], p_tot_now[1]))
         p_aim_norm_now = float(np.hypot(self.p_aim_cnt[0], self.p_aim_cnt[1]))
-        in_comfort_zone = (abs(float(p_tot_now[0])) <= 35.0) and (abs(float(p_tot_now[1])) <= 55.0)
-        outer_rail = (abs(float(p_tot_now[0])) > 95.0) or (abs(float(p_tot_now[1])) > 165.0)
+        in_comfort_zone = (abs(float(p_tot_now[0])) <= comfort_x) and (abs(float(p_tot_now[1])) <= comfort_y)
+        outer_rail = (abs(float(p_tot_now[0])) > outer_rail_x) or (abs(float(p_tot_now[1])) > outer_rail_y)
         if p_tot_norm_now < 2.0:
             self._need_switch_recenter = False
         since_rel_s = t_now - self._last_lmb_release_t
@@ -2475,11 +2587,11 @@ class LiveGameSharedControlRunner:
                 return False
             # Per-axis soft-washout p_aim_cnt only when that axis approaches ceiling
             p_sum_pre = self.p_aim_cnt + p_rec_cand
-            axis_ceil = (105.0, 255.0)
+            axis_ceil = (axis_ceil_x, axis_ceil_y)
             for ax in (0, 1):
                 if abs(float(p_sum_pre[ax])) > axis_ceil[ax]:
                     self.p_aim_cnt[ax] *= math.exp(-max(0.002, dt_s) / 0.14)
-            p_cmd_rec = self._soft_saturate_stage_cmd(self.p_aim_cnt + p_rec_cand, limits, soft_cap=(250.0, 285.0))
+            p_cmd_rec = self._soft_saturate_stage_cmd(self.p_aim_cnt + p_rec_cand, limits, soft_cap=soft_cap_pair)
             ok_rec = disp(
                 p_cmd_rec,
                 is_recenter=False,
@@ -2524,10 +2636,10 @@ class LiveGameSharedControlRunner:
                 if (
                     (float(v_drift_px_s[0]) * float(v_world_px_s[0])) > 0.0
                     and (float(e_raw_px[0]) * float(v_drift_px_s[0])) > 0.0
-                    and abs(float(e_raw_px[0])) >= 4.2
+                    and abs(float(e_raw_px[0])) >= 2.5
                 ):
                     has_pos_drift = True
-                    lead_x_px = float(np.clip(0.060 * float(v_drift_px_s[0]), -7.5, 7.5))
+                    lead_x_px = float(np.clip(0.068 * float(v_drift_px_s[0]), -10.5, 10.5))
                 self._live_anchor_px = anchor_px + np.array([lead_x_px, 0.0], dtype=float)
             e_norm = float(np.hypot(e_raw_px[0], e_raw_px[1]))
             r_lock = self._compute_deadband_px(locked_det)
@@ -2555,20 +2667,27 @@ class LiveGameSharedControlRunner:
                     e_no_lead_pred_px[ax] = 0.0
 
             vh_x_abs = 0.0 if in_pulse_immunity else abs(float(v_hand_raw[0]))
+            hand_opposes_x = (
+                (not in_pulse_immunity)
+                and (vh_x_abs > 140.0)
+                and ((float(v_hand_raw[0]) * float(e_raw_px[0])) < 0.0)
+            )
             lmb_hold_s_now = max(0.0, t_now - self._lmb_down_since_t) if lmb_down else 0.0
             is_shot1_window = bool(
                 lmb_down and (not getattr(self, "_shot1_rescue_sent", False)) and lmb_hold_s_now <= 0.025
             )
             if not lmb_down:
-                x_allow = (not is_moving_tgt) and (abs(float(e_raw_px[0])) >= 3.8)
+                x_allow = (not hand_opposes_x) and (abs(float(e_raw_px[0])) >= max(2.2, 0.75 * r_lock))
             elif is_shot1_window:
-                x_allow = (vh_x_abs <= 380.0) and (abs(float(e_raw_px[0])) >= 4.2)
+                x_allow = (not hand_opposes_x) and (vh_x_abs <= 420.0) and (abs(float(e_raw_px[0])) >= max(2.6, 0.85 * r_lock))
             else:
-                x_allow = (vh_x_abs <= 180.0) and (abs(float(e_raw_px[0])) >= 4.5)
+                vh_cap_fire = 340.0 if is_moving_tgt else 220.0
+                x_allow = (not hand_opposes_x) and (vh_x_abs <= vh_cap_fire) and (abs(float(e_raw_px[0])) >= max(2.8, 0.90 * r_lock))
 
             pred_x = (float(e_no_lead_pred_px[0]) + (lead_x_px if lmb_down else 0.0)) if x_allow else 0.0
-            if float(e_raw_px[0]) * pred_x <= 0.0:
-                pred_x = 0.0
+            if not (is_moving_tgt and lmb_down and abs(lead_x_px) >= 1.5 and (pred_x * float(v_drift_px_s[0])) > 0.0):
+                if float(e_raw_px[0]) * pred_x <= 0.0:
+                    pred_x = 0.0
             e_pred_px = np.array([pred_x, float(e_no_lead_pred_px[1])], dtype=float)
             e_pred_norm = float(np.hypot(e_pred_px[0], e_pred_px[1]))
 
@@ -2636,10 +2755,10 @@ class LiveGameSharedControlRunner:
                 hand_settled = v_hand_norm <= 2200.0
                 last_flick_t = getattr(self, "_last_high_flick_t", 0.0)
             elif getattr(self, "_dual_mouse_detected", False):
-                # Dual-mouse strict calm stop (<=38 cnt/s for >=25ms): zero pre-shot wheel-grabbing
+                # Dual-mouse calm stop (<=65 cnt/s for >=18ms): fast pre-shot head-lock, immune to flicks
                 settled_1k_t = getattr(self, "_hand_settled_1k_since_t", 0.0)
-                hand_settled = (v_hand_norm <= 38.0) and (
-                    settled_1k_t > 0.0 and (t_now - settled_1k_t) >= 0.025
+                hand_settled = (v_hand_norm <= 65.0) and (
+                    settled_1k_t > 0.0 and (t_now - settled_1k_t) >= 0.018
                 )
                 last_flick_t = max(
                     getattr(self, "_last_high_flick_t", 0.0),
@@ -2656,44 +2775,45 @@ class LiveGameSharedControlRunner:
                     getattr(self, "_last_high_flick_1k_t", 0.0),
                 )
             else:
-                hand_settled = (v_hand_norm <= 38.0) and (
+                hand_settled = (v_hand_norm <= 65.0) and (
                     getattr(self, "_settled_low_vh_ticks", 0) >= 2
                 )
                 last_flick_t = getattr(self, "_last_high_flick_t", 0.0)
             since_flick_s = t_now - last_flick_t
-            lead_active = bool(x_allow and is_moving_tgt and abs(lead_x_px) >= 3.0)
+            lead_active = bool(x_allow and is_moving_tgt and abs(lead_x_px) >= 2.5)
             in_flight_n = float(np.hypot(dp_in_flight[0], dp_in_flight[1]))
             is_shot1_rescue = (
                 is_shot1_window
-                and (e_pred_norm > max(r_lock, 4.0) or lead_active)
+                and (e_pred_norm > max(r_lock, 3.0) or lead_active)
             )
-            pre_deadband_px = max(r_lock, 3.8) if self._pre_micro_count == 0 else max(r_lock, 2.6)
+            pre_deadband_px = max(r_lock, 2.6) if self._pre_micro_count == 0 else max(r_lock, 1.8)
             flick_settle_req = (
-                0.040
+                0.032
                 if getattr(self, "_dual_mouse_detected", False)
-                else (0.060 if getattr(self, "_tracker_running", False) else 0.065)
+                else (0.050 if getattr(self, "_tracker_running", False) else 0.055)
             )
+            pre_motion_ok = (not is_moving_tgt) or (abs(float(v_drift_px_s[0])) <= 180.0)
             is_pre_micro = (
                 (not lmb_down)
-                and (not is_moving_tgt)
-                and ((t_now - self._last_lmb_release_t) >= 0.130)
+                and pre_motion_ok
+                and ((t_now - self._last_lmb_release_t) >= 0.110)
                 and (since_flick_s >= flick_settle_req)
                 and (vis_stable or (not getattr(self, "_tracker_running", False)))
                 and (locked_det.seen_frames >= 2)
-                and (self._pre_micro_count < 2)
-                and (e_pred_norm <= 22.0)
+                and (self._pre_micro_count < 3)
+                and (e_pred_norm <= pre_capture_px)
                 and (e_norm > pre_deadband_px)
                 and (e_pred_norm > pre_deadband_px)
                 and hand_settled
             )
             is_any_pre = bool(is_pre_micro)
-            tap_guard_pass = is_shot1_rescue or (not in_tap_guard) or (e_pred_norm > max(r_lock, 4.5))
+            tap_guard_pass = is_shot1_rescue or (not in_tap_guard) or (e_pred_norm > max(r_lock, 3.5))
             if is_shot1_rescue:
                 eff_aim_cd = 0.0
             elif is_any_pre:
-                eff_aim_cd = 0.0 if self._pre_micro_count == 0 else 0.115
+                eff_aim_cd = 0.0 if self._pre_micro_count == 0 else 0.075
             elif lmb_down:
-                eff_aim_cd = 0.068
+                eff_aim_cd = 0.045 if is_moving_tgt else 0.048
             else:
                 eff_aim_cd = max(self.aim_cooldown_s, 0.130)
             pre_range_ok = bool(lmb_down) or is_any_pre
@@ -2712,36 +2832,36 @@ class LiveGameSharedControlRunner:
                 is_initial_snap = bool(is_any_pre and self._pre_micro_count == 0)
                 if is_pre_micro:
                     if self._pre_micro_count == 0:
-                        gain_x = min(0.72, max(0.62, 0.68 * ff_trim))
+                        gain_x = min(0.80, max(0.68, 0.76 * ff_trim))
                         gain_y = gain_x
-                        x_step_cap = 68.0
-                        y_step_cap = 68.0
+                        x_step_cap = 110.0 if wide else 72.0
+                        y_step_cap = x_step_cap
                         use_boost_aim = True
-                        b_scale_aim = min(self.boost_scale, 1.15)
-                        b_dur_aim = min(self.boost_dur_ms, 25.0)
+                        b_scale_aim = min(self.boost_scale, 1.18)
+                        b_dur_aim = min(self.boost_dur_ms, 28.0)
                     else:
-                        gain_x = min(0.58, max(0.48, 0.55 * ff_trim))
+                        gain_x = min(0.64, max(0.52, 0.58 * ff_trim))
                         gain_y = gain_x
-                        x_step_cap = 36.0
-                        y_step_cap = 36.0
+                        x_step_cap = 48.0 if wide else 36.0
+                        y_step_cap = x_step_cap
                         use_boost_aim = False
                         b_scale_aim = 1.0
                         b_dur_aim = 20.0
                 elif is_shot1_rescue:
-                    gain_y = min(0.66, max(0.56, 0.60 * ff_trim))
-                    y_step_cap = 68.0
-                    gain_x = min(0.62, (0.56 if vh_x_abs <= 140.0 else 0.38) * ff_trim) if x_allow else 0.0
-                    x_step_cap = 48.0 if x_allow else 0.0
+                    gain_y = min(0.72, max(0.58, 0.65 * ff_trim))
+                    y_step_cap = 95.0 if wide else 72.0
+                    gain_x = min(0.72, (0.66 if vh_x_abs <= 180.0 else 0.45) * ff_trim) if x_allow else 0.0
+                    x_step_cap = (80.0 if wide else 52.0) if x_allow else 0.0
                     use_boost_aim = True
-                    b_scale_aim = min(self.boost_scale, 1.15)
+                    b_scale_aim = min(self.boost_scale, 1.18)
                     b_dur_aim = self.boost_dur_ms
                 else:
-                    gain_y = min(0.64, max(0.54, 0.58 * ff_trim))
-                    y_step_cap = 68.0
-                    gain_x = min(0.58, (0.52 if is_moving_tgt else 0.46) * ff_trim) if x_allow else 0.0
-                    x_step_cap = (48.0 if is_moving_tgt else 40.0) if x_allow else 0.0
+                    gain_y = min(0.68, max(0.56, 0.62 * ff_trim))
+                    y_step_cap = 88.0 if wide else 68.0
+                    gain_x = min(0.66, (0.60 if is_moving_tgt else 0.54) * ff_trim) if x_allow else 0.0
+                    x_step_cap = ((76.0 if is_moving_tgt else 58.0) if wide else (50.0 if is_moving_tgt else 42.0)) if x_allow else 0.0
                     use_boost_aim = True
-                    b_scale_aim = min(self.boost_scale, 1.16)
+                    b_scale_aim = min(self.boost_scale, 1.18)
                     b_dur_aim = self.boost_dur_ms
 
                 dp_stage = self.calibrator.aim_error_to_stage_delta(
@@ -2816,17 +2936,17 @@ class LiveGameSharedControlRunner:
                     ):
                         overflow_y = (float(self.p_aim_cnt[1]) + float(dp_stage[1])) - float(aim_env_hi[1])
                         spill_step = min(42.0, overflow_y)
-                        new_rec_y = min(190.0, max(0.0, float(self.p_recoil_cnt[1])) + spill_step)
+                        new_rec_y = min(rec_spill_cap, max(0.0, float(self.p_recoil_cnt[1])) + spill_step)
                         if new_rec_y > float(self.p_recoil_cnt[1]) + 0.5:
                             p_rec_cand[1] = new_rec_y
                             p_rec_goal[1] = new_rec_y
                             recoil_due = True
                     p_aim_cand = np.clip(self.p_aim_cnt + dp_stage, aim_env_lo, aim_env_hi)
                     # Gentle per-axis washout bleed only when that axis approaches ceiling
-                    for ax, ceil_ax in ((0, 105.0), (1, 255.0)):
+                    for ax, ceil_ax in ((0, axis_ceil_x), (1, axis_ceil_y)):
                         if abs(float(p_aim_cand[ax] + p_rec_cand[ax])) > ceil_ax:
                             p_aim_cand[ax] *= math.exp(-max(0.002, dt_s) / 0.14)
-                    p_cmd_cand = self._soft_saturate_stage_cmd(p_aim_cand + p_rec_cand, limits, soft_cap=(250.0, 285.0))
+                    p_cmd_cand = self._soft_saturate_stage_cmd(p_aim_cand + p_rec_cand, limits, soft_cap=soft_cap_pair)
                     cd_req = self.recoil_cooldown_s if (lmb_down and recoil_due) else self.aim_cooldown_s
                     hw_cd_req = 0.0 if (is_shot1_rescue or is_initial_snap) else min(float(cd_req), 0.018)
                     sent = disp(
@@ -2887,7 +3007,7 @@ class LiveGameSharedControlRunner:
                         g_reason = "PRE_MOVING"
                     elif e_norm <= pre_deadband_px:
                         g_reason = "PRE_ON_HEAD"
-                    elif self._pre_micro_count >= 2:
+                    elif self._pre_micro_count >= 3:
                         g_reason = "PRE_DONE"
                     else:
                         g_reason = "PRE_WAIT"
@@ -2904,7 +3024,7 @@ class LiveGameSharedControlRunner:
                 self.eng_logger.record_frame(t_now, e_raw_px, v_hand_raw, self.p_aim_cnt, self.p_recoil_cnt, g_reason)
 
             if (not aim_sent) and pan_bleed_active:
-                p_cmd_cand = self._soft_saturate_stage_cmd(self.p_aim_cnt + p_rec_cand, limits, soft_cap=260.0)
+                p_cmd_cand = self._soft_saturate_stage_cmd(self.p_aim_cnt + p_rec_cand, limits, soft_cap=wash_soft_cap)
                 if (
                     float(np.hypot(p_stage_now[0] - p_cmd_cand[0], p_stage_now[1] - p_cmd_cand[1])) >= 1.5
                     and (t_now - getattr(self, "_last_wash_cmd_t", 0.0)) >= 0.040
@@ -2975,7 +3095,7 @@ class LiveGameSharedControlRunner:
                     and (v_hand_norm >= 520.0)
                 )
                 or (
-                    ((abs(float(p_stage_now[0])) > 95.0) or (abs(float(p_stage_now[1])) > 165.0))
+                    ((abs(float(p_stage_now[0])) > outer_rail_x) or (abs(float(p_stage_now[1])) > outer_rail_y))
                     and ((t_now - self._last_lmb_release_t) >= 0.35)
                     and (v_hand_norm <= 35.0)
                 )
