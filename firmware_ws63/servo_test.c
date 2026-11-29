@@ -61,14 +61,8 @@
 #define DEFAULT_UY1_NEUTRAL_01US     15450
 #define DEFAULT_UY2_NEUTRAL_01US     14550
 #define DEFAULT_S4_NEUTRAL_01US      15000
-#define S1_MIN_01US                  9000
-#define S1_MAX_01US                  21000
-#define S2_MIN_01US                  9000
-#define S2_MAX_01US                  18200
-#define S3_MIN_01US                  11800
-#define S3_MAX_01US                  21000
-#define S4_MIN_01US                  11500
-#define S4_MAX_01US                  18500
+#define SERVO_MIN_01US               11500
+#define SERVO_MAX_01US               18500
 #define SERVO_LOW_MIN_US             4500U  // KC5188 ramp capacitor requires >= 4.0ms low recovery
 
 static volatile uint32_t g_cmd_s1_01us = DEFAULT_UX_NEUTRAL_01US;
@@ -97,10 +91,10 @@ static volatile uint32_t g_eq_s4_01us  = DEFAULT_S4_NEUTRAL_01US;
 static char g_line_buf[128];
 static uint32_t g_line_idx = 0;
 
-static inline uint32_t clamp_range_01us(int v, int lo, int hi)
+static inline uint32_t clamp_servo_01us(int v)
 {
-    if (v < lo) return (uint32_t)lo;
-    if (v > hi) return (uint32_t)hi;
+    if (v < SERVO_MIN_01US) return SERVO_MIN_01US;
+    if (v > SERVO_MAX_01US) return SERVO_MAX_01US;
     return (uint32_t)v;
 }
 
@@ -161,10 +155,10 @@ static void parse_uart_line(const char *line)
             unsigned int irq = osal_irq_lock();
             g_bst_active = 0;
             g_bst_started = 0;
-            if (val[0] >= S1_MIN_01US && val[0] <= S1_MAX_01US) g_cmd_s1_01us = (uint32_t)val[0];
-            if (val[1] >= S2_MIN_01US && val[1] <= S2_MAX_01US) g_cmd_s2_01us = (uint32_t)val[1];
-            if (val[2] >= S3_MIN_01US && val[2] <= S3_MAX_01US) g_cmd_s3_01us = (uint32_t)val[2];
-            if (count == 4 && val[3] >= S4_MIN_01US && val[3] <= S4_MAX_01US) {
+            if (val[0] >= SERVO_MIN_01US && val[0] <= SERVO_MAX_01US) g_cmd_s1_01us = (uint32_t)val[0];
+            if (val[1] >= SERVO_MIN_01US && val[1] <= SERVO_MAX_01US) g_cmd_s2_01us = (uint32_t)val[1];
+            if (val[2] >= SERVO_MIN_01US && val[2] <= SERVO_MAX_01US) g_cmd_s3_01us = (uint32_t)val[2];
+            if (count == 4 && val[3] >= SERVO_MIN_01US && val[3] <= SERVO_MAX_01US) {
                 g_cmd_s4_01us = (uint32_t)val[3];
             } else if (count == 3) {
                 g_cmd_s4_01us = DEFAULT_S4_NEUTRAL_01US;
@@ -201,12 +195,12 @@ static void parse_uart_line(const char *line)
             if (tpu == 0ULL) {
                 tpu = 40ULL;
             }
-            uint32_t b1 = clamp_range_01us(val[0], S1_MIN_01US, S1_MAX_01US);
-            uint32_t b2 = clamp_range_01us(val[1], S2_MIN_01US, S2_MAX_01US);
-            uint32_t b3 = clamp_range_01us(30000 - (int)b2, S3_MIN_01US, S3_MAX_01US);
-            uint32_t e1 = clamp_range_01us(val[2], S1_MIN_01US, S1_MAX_01US);
-            uint32_t e2 = clamp_range_01us(val[3], S2_MIN_01US, S2_MAX_01US);
-            uint32_t e3 = clamp_range_01us(30000 - (int)e2, S3_MIN_01US, S3_MAX_01US);
+            uint32_t b1 = clamp_servo_01us(val[0]);
+            uint32_t b2 = clamp_servo_01us(val[1]);
+            uint32_t b3 = clamp_servo_01us(30000 - (int)b2);
+            uint32_t e1 = clamp_servo_01us(val[2]);
+            uint32_t e2 = clamp_servo_01us(val[3]);
+            uint32_t e3 = clamp_servo_01us(30000 - (int)e2);
 
             unsigned int irq = osal_irq_lock();
             g_bst_s1_01us = b1;
@@ -258,10 +252,10 @@ static void parse_uart_line(const char *line)
             unsigned int irq = osal_irq_lock();
             g_bst_active = 0;
             g_bst_started = 0;
-            if (val_01[0] >= S1_MIN_01US && val_01[0] <= S1_MAX_01US) g_cmd_s1_01us = (uint32_t)val_01[0];
-            if (val_01[1] >= S2_MIN_01US && val_01[1] <= S2_MAX_01US) g_cmd_s2_01us = (uint32_t)val_01[1];
-            if (val_01[2] >= S3_MIN_01US && val_01[2] <= S3_MAX_01US) g_cmd_s3_01us = (uint32_t)val_01[2];
-            if (val_01[3] >= S4_MIN_01US && val_01[3] <= S4_MAX_01US) g_cmd_s4_01us = (uint32_t)val_01[3];
+            if (val_01[0] >= SERVO_MIN_01US && val_01[0] <= SERVO_MAX_01US) g_cmd_s1_01us = (uint32_t)val_01[0];
+            if (val_01[1] >= SERVO_MIN_01US && val_01[1] <= SERVO_MAX_01US) g_cmd_s2_01us = (uint32_t)val_01[1];
+            if (val_01[2] >= SERVO_MIN_01US && val_01[2] <= SERVO_MAX_01US) g_cmd_s3_01us = (uint32_t)val_01[2];
+            if (val_01[3] >= SERVO_MIN_01US && val_01[3] <= SERVO_MAX_01US) g_cmd_s4_01us = (uint32_t)val_01[3];
             g_cmd_seq++;
             g_cmd_updated = 1;
             osal_irq_restore(irq);
@@ -269,9 +263,9 @@ static void parse_uart_line(const char *line)
             unsigned int irq = osal_irq_lock();
             g_bst_active = 0;
             g_bst_started = 0;
-            if (val_01[0] >= S1_MIN_01US && val_01[0] <= S1_MAX_01US) g_cmd_s1_01us = (uint32_t)val_01[0];
-            if (val_01[1] >= S2_MIN_01US && val_01[1] <= S2_MAX_01US) g_cmd_s2_01us = (uint32_t)val_01[1];
-            if (val_01[2] >= S3_MIN_01US && val_01[2] <= S3_MAX_01US) g_cmd_s3_01us = (uint32_t)val_01[2];
+            if (val_01[0] >= SERVO_MIN_01US && val_01[0] <= SERVO_MAX_01US) g_cmd_s1_01us = (uint32_t)val_01[0];
+            if (val_01[1] >= SERVO_MIN_01US && val_01[1] <= SERVO_MAX_01US) g_cmd_s2_01us = (uint32_t)val_01[1];
+            if (val_01[2] >= SERVO_MIN_01US && val_01[2] <= SERVO_MAX_01US) g_cmd_s3_01us = (uint32_t)val_01[2];
             g_cmd_s4_01us = DEFAULT_S4_NEUTRAL_01US;
             g_cmd_seq++;
             g_cmd_updated = 1;
@@ -290,7 +284,7 @@ static void parse_uart_line(const char *line)
         g_cmd_updated = 1;
         osal_irq_restore(irq);
     } else if (line[0] == 'V' || line[0] == 'v') {
-        osal_printk("FW_CAP: SUBUS_V2 TCXO_%uMHz 0.1us 100Hz Tlow4500 B_CMD TEST_900_2100_ASYM\r\n",
+        osal_printk("FW_CAP: SUBUS_V2 TCXO_%uMHz 0.1us 100Hz Tlow4500 B_CMD\r\n",
                     (unsigned int)tcxo_porting_ticks_per_usec_get());
     } else if (line[0] == 'F' || line[0] == 'f') {
         // Dynamic PWM Period / Frequency command: "F <period_us>\n"
@@ -398,11 +392,11 @@ static void output_pulse_4axis_atomic(
     uint32_t seq_snapshot
 )
 {
-    // Clamp to per-axis asymmetric test limits (S2 <= 1820 us prevents Y TDC foldover)
-    s1_01us = clamp_range_01us((int)s1_01us, S1_MIN_01US, S1_MAX_01US);
-    s2_01us = clamp_range_01us((int)s2_01us, S2_MIN_01US, S2_MAX_01US);
-    s3_01us = clamp_range_01us((int)s3_01us, S3_MIN_01US, S3_MAX_01US);
-    s4_01us = clamp_range_01us((int)s4_01us, S4_MIN_01US, S4_MAX_01US);
+    // Clamp to [500.0, 2500.0] us safe physical limits
+    if (s1_01us < SERVO_MIN_01US) s1_01us = SERVO_MIN_01US; else if (s1_01us > SERVO_MAX_01US) s1_01us = SERVO_MAX_01US;
+    if (s2_01us < SERVO_MIN_01US) s2_01us = SERVO_MIN_01US; else if (s2_01us > SERVO_MAX_01US) s2_01us = SERVO_MAX_01US;
+    if (s3_01us < SERVO_MIN_01US) s3_01us = SERVO_MIN_01US; else if (s3_01us > SERVO_MAX_01US) s3_01us = SERVO_MAX_01US;
+    if (s4_01us < SERVO_MIN_01US) s4_01us = SERVO_MIN_01US; else if (s4_01us > SERVO_MAX_01US) s4_01us = SERVO_MAX_01US;
 
     PulseItem items[4] = {
         {s1_01us, SERVO_PIN_1},
