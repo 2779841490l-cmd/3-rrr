@@ -249,6 +249,7 @@ class LiveGameSharedControlRunner:
         report_path: str = DEFAULT_REPORT_PATH,
         synthetic_capture: bool = False,
         enable_gui: bool = True,
+        stage_mouse_filter: Optional[str] = None,
     ) -> None:
         self.config_path = config_path
         self.report_path = report_path
@@ -263,8 +264,18 @@ class LiveGameSharedControlRunner:
             float(self.config["stage_kinematics"]["u0_neutral_us"][1]),
         )
 
-        # Initialize WS63 + 3200 DPI Raw Input sensor cleanly
+        # Initialize WS63 + Raw Input sensor cleanly
         self.trainer: HardwareRectangleTrainer = self.calibrator.ensure_trainer()
+        if stage_mouse_filter and str(stage_mouse_filter).strip():
+            flt = str(stage_mouse_filter).strip().upper()
+            sensor = getattr(self.trainer, "sensor", None)
+            if sensor is not None:
+                sensor.device_filter = flt
+                if hasattr(sensor, "_dev_ok"):
+                    sensor._dev_ok.clear()
+                if hasattr(sensor, "reset_origin"):
+                    sensor.reset_origin()
+            print(f"[STAGE_MOUSE] Runtime filter override -> {flt}")
 
         vision_cfg = self.config.get("vision", {})
         raw_yolo_path = vision_cfg.get("yolo_weights_path")
@@ -599,20 +610,32 @@ class LiveGameSharedControlRunner:
         self.u0_neutral_us = (1490.0, 1360.0)
         self.calibrator.u0_neutral = np.array([1490.0, 1360.0], dtype=float)
         self.calibrator._last_u_lin = self.calibrator.u0_neutral.copy()
-        self.live_max_x_cnt = max(self.live_max_x_cnt, 520.0)
-        self.live_max_y_cnt = max(self.live_max_y_cnt, 520.0)
-        self.spray_max_x_cnt = max(self.spray_max_x_cnt, 560.0)
-        self.spray_max_y_cnt = max(self.spray_max_y_cnt, 580.0)
+        dpi_scale = float(
+            np.clip(
+                np.linalg.norm(self.calibrator.J_stage, ord="fro")
+                / max(1e-6, float(np.linalg.norm(self.calibrator.J_ref, ord="fro"))),
+                0.25,
+                1.15,
+            )
+        )
+        wide_scale = min(1.0, dpi_scale * 1.45)
+        wide_x = round(max(220.0, 520.0 * wide_scale), 1)
+        wide_y = round(max(240.0, 520.0 * wide_scale), 1)
+        self.live_max_x_cnt = wide_x
+        self.live_max_y_cnt = wide_y
+        self.spray_max_x_cnt = round(wide_x * 1.08, 1)
+        self.spray_max_y_cnt = round(wide_y * 1.12, 1)
         self.max_aim_dist_px = max(self.max_aim_dist_px, 72.0)
         self.asym_wide_mode = True
         try:
             drv.move_smooth_raw(self.u0_neutral_us[0], self.u0_neutral_us[1], duration_s=0.18, rate_hz=50.0)
         except Exception:
             pass
+        est_dpi = int(round(3200.0 * dpi_scale))
         print(
             f"[CS2_ASYM_WIDE] Firmware '{fw_ver}' detected -> unlocked S1=[{s1_lo:.0f},{s1_hi:.0f}]us, "
             f"S2=[{s2_lo:.0f},{s2_hi:.0f}]us (Y-TDC locked), u0={self.u0_neutral_us}, "
-            f"live_env=({self.live_max_x_cnt:.0f},{self.live_max_y_cnt:.0f})cnt"
+            f"est_dpi~{est_dpi}, live_env=({self.live_max_x_cnt:.0f},{self.live_max_y_cnt:.0f})cnt"
         )
 
     def _compute_deadband_px(self, det: Optional[TargetDetection]) -> float:
@@ -2318,15 +2341,19 @@ class LiveGameSharedControlRunner:
         limits = np.array([self.live_max_x_cnt, self.live_max_y_cnt], dtype=float)
         wide = bool(getattr(self, "asym_wide_mode", False))
         if wide:
-            aim_env_lo = np.array([-min(280.0, self.live_max_x_cnt), -240.0], dtype=float)
-            aim_env_hi = np.array([min(280.0, self.live_max_x_cnt), 420.0], dtype=float)
-            comfort_x, comfort_y = 95.0, 110.0
-            outer_rail_x, outer_rail_y = 240.0, 320.0
-            axis_ceil_x, axis_ceil_y = 250.0, 400.0
-            soft_cap_pair = (460.0, 480.0)
-            wash_soft_cap = 460.0
-            switch_rec_x, switch_rec_y = 260.0, 320.0
-            rec_spill_cap = 380.0
+            aim_env_lo = np.array([-min(280.0, self.live_max_x_cnt), -min(240.0, self.live_max_y_cnt)], dtype=float)
+            aim_env_hi = np.array([min(280.0, self.live_max_x_cnt), min(420.0, self.live_max_y_cnt)], dtype=float)
+            comfort_x = min(95.0, 0.32 * float(self.live_max_x_cnt))
+            comfort_y = min(110.0, 0.35 * float(self.live_max_y_cnt))
+            outer_rail_x = min(240.0, 0.85 * float(self.live_max_x_cnt))
+            outer_rail_y = min(320.0, 0.88 * float(self.live_max_y_cnt))
+            axis_ceil_x = min(250.0, 0.88 * float(self.live_max_x_cnt))
+            axis_ceil_y = min(400.0, 0.92 * float(self.live_max_y_cnt))
+            soft_cap_pair = (min(460.0, 0.92 * float(self.live_max_x_cnt)), min(480.0, 0.95 * float(self.live_max_y_cnt)))
+            wash_soft_cap = min(460.0, 0.92 * min(float(self.live_max_x_cnt), float(self.live_max_y_cnt)))
+            switch_rec_x = min(260.0, 0.88 * float(self.live_max_x_cnt))
+            switch_rec_y = min(320.0, 0.88 * float(self.live_max_y_cnt))
+            rec_spill_cap = min(380.0, 0.78 * float(self.live_max_y_cnt))
             pre_capture_px = 38.0
         else:
             aim_env_lo = np.array([-min(115.0, self.live_max_x_cnt), -150.0], dtype=float)
@@ -3823,6 +3850,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="CS2 3-RRR Live Shared-Control Resident Runner")
     parser.add_argument("--config", type=str, default=DEFAULT_CONFIG_PATH, help="Path to config_hil.json")
     parser.add_argument("--report", type=str, default=DEFAULT_REPORT_PATH, help="Output path for live_session_report.json")
+    parser.add_argument("--stage-mouse", type=str, default="", help="Optional runtime stage mouse Raw Input filter substring")
     parser.add_argument("--self-test", action="store_true", help="Run non-interactive COM4 + ROI FPS + hotkey self-test")
     parser.add_argument("--no-gui", action="store_true", help="Disable topmost 256x256 CS2 3-RRR Vision HUD window")
     parser.add_argument("--duration", type=float, default=0.0, help="Optional live session duration limit in seconds (0 = until END)")
@@ -3836,6 +3864,7 @@ def main() -> int:
         report_path=args.report,
         synthetic_capture=False,
         enable_gui=(False if args.self_test else (not args.no_gui)),
+        stage_mouse_filter=(args.stage_mouse if args.stage_mouse else None),
     )
     if args.self_test:
         runner.run_self_test()

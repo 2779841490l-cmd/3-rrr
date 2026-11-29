@@ -657,6 +657,13 @@ class FastSelfCalibrator:
         J_emp = J_emp_raw.copy()
         det_emp = float(np.linalg.det(J_emp))
         cond_emp = float(np.linalg.cond(J_emp)) if abs(det_emp) > 1e-4 else 999.0
+        s_dpi = float(
+            np.clip(
+                np.linalg.norm(J_emp, ord="fro") / max(1e-6, float(np.linalg.norm(self.J_ref, ord="fro"))),
+                0.15,
+                2.0,
+            )
+        )
         alpha_raw_deg = self._estimate_rotation_deg(J_emp, self.J_ref)
         alpha_deg = float(np.clip(alpha_raw_deg, -35.0, 35.0))
         alpha_rad = math.radians(alpha_deg)
@@ -667,13 +674,15 @@ class FastSelfCalibrator:
             ],
             dtype=float,
         )
-        J_rot_prior = R_alpha @ self.J_ref
+        J_rot_prior = s_dpi * (R_alpha @ self.J_ref)
+        det_floor = max(0.05, 0.35 * (s_dpi ** 2))
 
-        if abs(det_emp) >= 0.35 and cond_emp <= 6.0:
-            # Trust 88% empirical COM4+3200DPI Jacobian, 12% rotated prior for mild regularization
+        if abs(det_emp) >= det_floor and cond_emp <= 6.0:
+            # Trust 88% empirical COM4+optical Jacobian, 12% DPI-scaled rotated prior
             J_stage = 0.88 * J_emp + 0.12 * J_rot_prior
         else:
-            delta_J = np.clip(J_emp - J_rot_prior, -0.35, 0.35)
+            clip_lim = 0.35 * max(0.3, s_dpi)
+            delta_J = np.clip(J_emp - J_rot_prior, -clip_lim, clip_lim)
             J_stage = J_rot_prior + max(float(prior_shrinkage), 0.25) * delta_J
         K_stage = np.linalg.inv(J_stage)
 
@@ -699,6 +708,7 @@ class FastSelfCalibrator:
             "J_stage": np.round(J_stage, 4).tolist(),
             "K_stage": np.round(K_stage, 5).tolist(),
             "mounting_angle_deg": round(alpha_deg, 2),
+            "est_dpi": int(round(3200.0 * s_dpi)),
             "recon_error_pct": round(100.0 * recon_emp_err, 2),
             "recon_ref_error_pct": round(100.0 * recon_ref_err, 2),
             "inv_consistency": inv_consistency,
